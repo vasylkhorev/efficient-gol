@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="sk">
+<meta charset="utf-8"/>
+<title>Grid: Web Worker (Fixed, Unified Layout + Metrics)</title>
+<style>
+    html, body { margin: 0; background: #fff; overflow: hidden; }
+    #view { display: block; width: 100%; height: 100vh; background: #fff; cursor: crosshair; }
+    #stats {
+        position: fixed; top: 10px; left: 10px;
+        font: 22px monospace; color: #333;
+        background: rgba(255, 255, 255, 0.95);
+        padding: 12px 18px; border-radius: 10px;
+        box-shadow: 0 2px 8px rgba(0,0,0,0.15);
+        user-select: none; white-space: pre; line-height: 1.6;
+    }
+</style>
+
+<body>
+<canvas id="view"></canvas>
+<div id="stats">Loading...</div>
+
+<script>
+    // === MAIN THREAD ===
+
+    const canvas = document.getElementById('view');
+    const ctx = canvas.getContext('2d');
+    const stats = document.getElementById('stats');
+
+    const COLS = 2000, ROWS = 2000, CELL = 1;
+    let filled = new Uint8Array(COLS * ROWS); // current frame from worker
+
+    // --- camera / zoom ---
+    let camX=0,camY=0,S=1.0,drag=false,sx=0,sy=0,ox=0,oy=0;
+    function fit(){canvas.width=innerWidth;canvas.height=innerHeight;}
+    addEventListener('resize',fit,{passive:true}); fit();
+
+    canvas.addEventListener('pointerdown',e=>{drag=true;sx=e.clientX;sy=e.clientY;ox=camX;oy=camY;canvas.setPointerCapture(e.pointerId);});
+    canvas.addEventListener('pointermove',e=>{if(!drag)return;camX=ox-(e.clientX-sx)/S;camY=oy-(e.clientY-sy)/S;});
+    canvas.addEventListener('pointerup',e=>{drag=false;try{canvas.releasePointerCapture(e.pointerId);}catch{};});
+    canvas.addEventListener('wheel',e=>{
+        if(!(e.altKey||e.ctrlKey||e.metaKey))return; e.preventDefault();
+        const r=canvas.getBoundingClientRect(); const vx=e.clientX-r.left,vy=e.clientY-r.top;
+        const wx=camX+vx/S,wy=camY+vy/S; const f=e.deltaY>0?1/1.2:1.2;
+        const newS=Math.min(16,Math.max(0.25,S*f)); camX=wx-vx/newS; camY=wy-vy/newS; S=newS;
+    },{passive:false});
+
+    // --- metrics ---
+    let stepSum=0,stepSamples=0,drawSum=0,drawSamples=0,totalSum=0,totalSamples=0,last=performance.now();
+    function measure(fn){const t1=performance.now();fn();return performance.now()-t1;}
+    function monitor(){
+        const now=performance.now();
+        if(now-last>=1000){
+            const s=(stepSum/Math.max(1,stepSamples)).toFixed(2),
+                d=(drawSum/Math.max(1,drawSamples)).toFixed(2),
+                t=(totalSum/Math.max(1,totalSamples)).toFixed(2);
+            stats.textContent=`Step calculation: ${s} ms\nDrawing:          ${d} ms\nTotal per step:   ${t} ms\n[Web Worker ✓]`;
+            stepSum=drawSum=totalSum=stepSamples=drawSamples=totalSamples=0;
+            last=now;
+        }
+        requestAnimationFrame(monitor);
+    }
+    requestAnimationFrame(monitor);
+
+    // --- worker code ---
+    const workerCode = `
+  let COLS, ROWS, filled, next;
+
+  onmessage = (e) => {
+    if (e.data.init) {
+      COLS = e.data.COLS;
+      ROWS = e.data.ROWS;
+      filled = new Uint8Array(COLS * ROWS);
+      next   = new Uint8Array(COLS * ROWS);
+      for (let i = 0; i < filled.length; i++) {
+        filled[i] = Math.random() < 0.5 ? 1 : 0;
+      }
+    }
+
+    // Compute next generation
+    const t1 = performance.now();
+    for (let y = 0; y < ROWS; y++) {
+      for (let x = 0; x < COLS; x++) {
+        let n = 0;
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            const nx = x + dx, ny = y + dy;
+            if (nx < 0 || ny < 0 || nx >= COLS || ny >= ROWS) continue;
+            n += filled[ny * COLS + nx];
+          }
+        }
+        const i = y * COLS + x;
+        next[i] = (n === 3 || (n === 2 && filled[i])) ? 1 : 0;
+      }
+    }
+    [filled, next] = [next, filled];
+    const t2 = performance.now();
+    postMessage({ buffer: filled.slice().buffer, time: t2 - t1 }, [filled.slice().buffer]);
+  };
+`;
+
+    const blob = new Blob([workerCode], { type: "application/javascript" });
+    const worker = new Worker(URL.createObjectURL(blob));
+    worker.postMessage({ init: true, COLS, ROWS });
+
+    let waiting = false;
+    worker.onmessage = (e) => {
+        const stepTime = e.data.time;
+        filled = new Uint8Array(e.data.buffer);
+        stepSum += stepTime; stepSamples++;
+        totalSum += stepTime; totalSamples++;
+        waiting = false;
+    };
+
+    // --- drawing ---
+    function draw(){
+        const W=canvas.width,H=canvas.height;
+        const left=camX,top=camY,right=camX+W/S,bottom=camY+H/S;
+        const cs=Math.max(0,Math.floor(left/CELL)),ce=Math.min(COLS-1,Math.ceil(right/CELL));
+        const rs=Math.max(0,Math.floor(top/CELL)),re=Math.min(ROWS-1,Math.ceil(bottom/CELL));
+        ctx.save(); ctx.scale(S,S); ctx.translate(-camX,-camY);
+        ctx.fillStyle='#fff'; ctx.fillRect(left,top,right-left,bottom-top);
+        ctx.fillStyle='#000';
+        for(let y=rs;y<=re;y++){const off=y*COLS;for(let x=cs;x<=ce;x++)if(filled[off+x])ctx.fillRect(x,y,1,1);}
+        ctx.restore();
+    }
+
+    // --- loop ---
+    let prev = performance.now();
+    const STEP_INTERVAL = 1000 / 30;
+
+    function loop(now) {
+        const delta = now - prev;
+        let total = 0;
+
+        if (delta >= STEP_INTERVAL && !waiting) {
+            prev = now - (delta % STEP_INTERVAL);
+            worker.postMessage({ step: true });
+            waiting = true;
+        }
+
+        const drawTime = measure(draw);
+        drawSum += drawTime; drawSamples++;
+        total += drawTime;
+        totalSum += total; totalSamples++;
+
+        requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+</script>
+</body>
+</html>

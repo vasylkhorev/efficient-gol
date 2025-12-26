@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="sk">
+<meta charset="utf-8"/>
+<title>GPU Life (WebGL2) — čistý Conway</title>
+<style>
+    html, body {
+        margin: 0;
+        overflow: hidden;
+        background: #fff
+    }
+
+    #view {
+        display: block;
+        width: 100vw;
+        height: 100vh;
+        cursor: crosshair
+    }
+
+    #stats {
+        position: fixed;
+        top: 10px;
+        left: 10px;
+        font: 22px monospace;
+        color: #333;
+        background: rgba(255, 255, 255, .95);
+        padding: 12px 18px;
+        border-radius: 10px;
+        box-shadow: 0 2px 8px rgba(0, 0, 0, .15);
+        user-select: none;
+        white-space: pre;
+        line-height: 1.6
+    }
+</style>
+<body>
+<canvas id="view"></canvas>
+<div id="stats">Loading…</div>
+
+<script>
+    (() => {
+        const canvas = document.getElementById('view');
+        const gl = canvas.getContext('webgl2', {antialias: false});
+        if (!gl) {
+            alert('WebGL2 not supported');
+            return;
+        }
+
+        const COLS = 2000, ROWS = 2000;        // veľkosť mriežky
+        const STEP_INTERVAL = 1000 / 60;         // 30 FPS simulácia
+        let camX = 0, camY = 0, S = 1.0, dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
+
+        function fit() {
+            canvas.width = innerWidth;
+            canvas.height = innerHeight;
+            gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
+        }
+
+        addEventListener('resize', fit, {passive: true});
+        fit();
+
+        canvas.addEventListener('pointerdown', e => {
+            dragging = true;
+            sx = e.clientX;
+            sy = e.clientY;
+            ox = camX;
+            oy = camY;
+            canvas.setPointerCapture(e.pointerId);
+        });
+        canvas.addEventListener('pointermove', e => {
+            if (!dragging) return;
+            camX = ox - (e.clientX - sx) / S;
+            camY = oy + (e.clientY - sy) / S;
+        });
+        canvas.addEventListener('pointerup', e => {
+            dragging = false;
+            try {
+                canvas.releasePointerCapture(e.pointerId);
+            } catch {
+            }
+            ;
+        });
+        canvas.addEventListener('wheel', e => {
+            if (!(e.altKey || e.ctrlKey || e.metaKey)) return;
+            e.preventDefault();
+            const r = canvas.getBoundingClientRect(), vx = e.clientX - r.left, vy = e.clientY - r.top;
+            const wx = camX + vx / S, wy = camY + vy / S;
+            const f = e.deltaY > 0 ? 1 / 1.2 : 1.2;
+            const newS = Math.min(32, Math.max(0.125, S * f));
+            camX = wx - vx / newS;
+            camY = wy - vy / newS;
+            S = newS;
+        }, {passive: false});
+
+        const stats = document.getElementById('stats');
+        let stepSum = 0, drawSum = 0, stepSamples = 0, drawSamples = 0, lastMeter = performance.now();
+
+        const vs = `#version 300 es
+  out vec2 v_uv;
+  void main(){
+    vec2 p=vec2((gl_VertexID<<1)&2, gl_VertexID&2);
+    v_uv=p; gl_Position=vec4(p*2.0-1.0,0,1);
+  }`;
+
+        const fsStep = `#version 300 es
+  precision highp float;
+  precision highp sampler2D;
+  in vec2 v_uv; out vec4 fragColor;
+  uniform sampler2D u_curr; uniform vec2 u_texel;
+  float R(ivec2 p){return texelFetch(u_curr,p,0).r;}
+  void main(){
+    ivec2 s=textureSize(u_curr,0);
+    ivec2 p=ivec2(v_uv*vec2(s));
+    float n=0.0;
+    for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx){
+      if(dx==0&&dy==0)continue;
+      ivec2 q=clamp(p+ivec2(dx,dy),ivec2(0),s-1);
+      n+=R(q);
+    }
+    float self=R(p);
+    float next=(n==3.0||(n==2.0&&self>0.5))?1.0:0.0;
+    fragColor=vec4(next,next,next,1.0);
+  }`;
+
+        const fsDraw = `#version 300 es
+  precision highp float;
+  precision highp sampler2D;
+  in vec2 v_uv; out vec4 fragColor;
+  uniform sampler2D u_curr;
+  uniform vec2 u_grid,u_canvas,u_cam;
+  uniform float u_scale;
+  void main(){
+    vec2 frag=v_uv*u_canvas;
+    vec2 world=u_cam+frag/u_scale;
+    vec2 uv=world/u_grid;
+    if(any(lessThan(uv,vec2(0)))||any(greaterThan(uv,vec2(1)))){fragColor=vec4(1);return;}
+    float a=texture(u_curr,uv).r;
+    fragColor=vec4(vec3(1.0-a),1.0);
+  }`;
+
+        function compile(type, src) {
+            const s = gl.createShader(type);
+            gl.shaderSource(s, src);
+            gl.compileShader(s);
+            if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw gl.getShaderInfoLog(s);
+            return s;
+        }
+
+        function program(vs, fs) {
+            const p = gl.createProgram();
+            gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
+            gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+            gl.linkProgram(p);
+            if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw gl.getProgramInfoLog(p);
+            return p;
+        }
+
+        const progStep = program(vs, fsStep);
+        const progDraw = program(vs, fsDraw);
+        const vao = gl.createVertexArray();
+        gl.bindVertexArray(vao);
+
+        const uStep = {
+            curr: gl.getUniformLocation(progStep, 'u_curr'),
+            texel: gl.getUniformLocation(progStep, 'u_texel')
+        };
+        const uDraw = {
+            curr: gl.getUniformLocation(progDraw, 'u_curr'),
+            grid: gl.getUniformLocation(progDraw, 'u_grid'),
+            canvas: gl.getUniformLocation(progDraw, 'u_canvas'),
+            cam: gl.getUniformLocation(progDraw, 'u_cam'),
+            scale: gl.getUniformLocation(progDraw, 'u_scale')
+        };
+
+        function makeTex() {
+            const t = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, t);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, COLS, ROWS, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+            return t;
+        }
+
+        const texA = makeTex(), texB = makeTex();
+
+        function makeFbo(tex) {
+            const fb = gl.createFramebuffer();
+            gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+            gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+            return fb;
+        }
+
+        const fboA = makeFbo(texA), fboB = makeFbo(texB);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+        function seed() {
+            const bytes = new Uint8Array(COLS * ROWS * 4);
+            for (let i = 0; i < COLS * ROWS; i++) {
+                const v = Math.random() < 0.5 ? 255 : 0;
+                bytes.set([v, v, v, 255], i * 4);
+            }
+            gl.bindTexture(gl.TEXTURE_2D, texA);
+            gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, COLS, ROWS, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+        }
+
+        seed();
+
+        let currTex = texA, nextTex = texB, currFbo = fboA, nextFbo = fboB;
+
+        function step() {
+            gl.useProgram(progStep);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, nextFbo);
+            gl.viewport(0, 0, COLS, ROWS);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, currTex);
+            gl.uniform1i(uStep.curr, 0);
+            gl.uniform2f(uStep.texel, 1 / COLS, 1 / ROWS);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+            [currTex, nextTex] = [nextTex, currTex];
+            [currFbo, nextFbo] = [nextFbo, currFbo];
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        }
+
+        function draw() {
+            gl.useProgram(progDraw);
+            gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, currTex);
+            gl.uniform1i(uDraw.curr, 0);
+            gl.uniform2f(uDraw.grid, COLS, ROWS);
+            gl.uniform2f(uDraw.canvas, gl.drawingBufferWidth, gl.drawingBufferHeight);
+            gl.uniform2f(uDraw.cam, camX, camY);
+            gl.uniform1f(uDraw.scale, S);
+            gl.drawArrays(gl.TRIANGLES, 0, 3);
+        }
+
+        let prev = performance.now(), acc = 0;
+
+        function loop(now) {
+            const dt = now - prev;
+            prev = now;
+            acc += dt;
+            while (acc >= STEP_INTERVAL) {
+                const s1 = performance.now();
+                step();
+                const s2 = performance.now();
+                stepSum += s2 - s1;
+                stepSamples++;
+                acc -= STEP_INTERVAL;
+            }
+            const d1 = performance.now();
+            draw();
+            const d2 = performance.now();
+            drawSum += d2 - d1;
+            drawSamples++;
+            if (now - lastMeter >= 1000) {
+                stats.textContent = `GPU Step: ${(stepSum / Math.max(1, stepSamples)).toFixed(2)} ms
+GPU Draw: ${(drawSum / Math.max(1, drawSamples)).toFixed(2)} ms
+Grid: ${COLS}×${ROWS}
+Pan/Zoom: drag + ALT/CTRL + wheel`;
+                stepSum = drawSum = stepSamples = drawSamples = 0;
+                lastMeter = now;
+            }
+            requestAnimationFrame(loop);
+        }
+
+        requestAnimationFrame(loop);
+    })();
+</script>
+</body>
+</html>

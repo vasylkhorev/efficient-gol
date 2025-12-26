@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="sk">
+<meta charset="utf-8"/>
+<title>Grid: Dirty Rectangles (GLOBAL) + Camera + Metrics</title>
+<style>
+    html, body {
+        margin: 0;
+        background: #fff;
+        overflow: hidden;
+    }
+    #view {
+        display: block;
+        width: 100%;
+        height: 100vh;
+        background: #fff;
+        cursor: crosshair;
+    }
+    #stats {
+        position: fixed;
+        top: 10px;
+        left: 10px;
+        font: 22px monospace;
+        color: #333;
+        background: rgba(255, 255, 255, 0.95);
+        padding: 12px 18px;
+        border-radius: 10px;
+        box-shadow: 0 2px 8px rgba(0,0,0,0.15);
+        user-select: none;
+        white-space: pre;
+        line-height: 1.6;
+    }
+</style>
+
+<body>
+<canvas id="view"></canvas>
+<div id="stats">Loading...</div>
+
+<script>
+    const canvas = document.getElementById('view');
+    const ctx = canvas.getContext('2d');
+    const stats = document.getElementById('stats');
+
+    // --- world ---
+    const COLS = 2000, ROWS = 2000, CELL = 1;
+    const filled = new Uint8Array(COLS * ROWS);
+    const next   = new Uint8Array(COLS * ROWS);
+    for (let i = 0; i < filled.length; i++) filled[i] = Math.random() < 0.5 ? 1 : 0;
+
+    // --- metrics ---
+    let stepSum = 0, drawSum = 0, totalSum = 0;
+    let stepSamples = 0, drawSamples = 0, totalSamples = 0;
+    let last = performance.now();
+
+    function measure(fn) {
+        const t1 = performance.now();
+        fn();
+        return performance.now() - t1;
+    }
+
+    function monitor() {
+        const now = performance.now();
+        if (now - last >= 1000) {
+            const s = (stepSum   / Math.max(1, stepSamples  )).toFixed(2);
+            const d = (drawSum   / Math.max(1, drawSamples  )).toFixed(2);
+            const t = (totalSum  / Math.max(1, totalSamples )).toFixed(2);
+            stats.textContent =
+                `Step calculation: ${s} ms
+Drawing:          ${d} ms
+Total per step:   ${t} ms`;
+            stepSum = drawSum = totalSum = stepSamples = drawSamples = totalSamples = 0;
+            last = now;
+        }
+        requestAnimationFrame(monitor);
+    }
+    requestAnimationFrame(monitor);
+
+    // --- camera ---
+    let camX = 0, camY = 0, S = 1.0;
+    let drag = false, sx = 0, sy = 0, ox = 0, oy = 0;
+
+    function fit() {
+        canvas.width = innerWidth;
+        canvas.height = innerHeight;
+    }
+    addEventListener('resize', fit, { passive: true });
+    fit();
+
+    canvas.addEventListener('pointerdown', e => {
+        drag = true; sx = e.clientX; sy = e.clientY; ox = camX; oy = camY;
+        canvas.setPointerCapture(e.pointerId);
+    });
+    canvas.addEventListener('pointermove', e => {
+        if (!drag) return;
+        camX = ox - (e.clientX - sx) / S;
+        camY = oy - (e.clientY - sy) / S;
+    });
+    canvas.addEventListener('pointerup', e => {
+        drag = false;
+        try { canvas.releasePointerCapture(e.pointerId); } catch {}
+    });
+    canvas.addEventListener('wheel', e => {
+        if (!(e.altKey || e.ctrlKey || e.metaKey)) return;
+        e.preventDefault();
+        const r = canvas.getBoundingClientRect();
+        const vx = e.clientX - r.left, vy = e.clientY - r.top;
+        const wx = camX + vx / S,      wy = camY + vy / S;
+        const f = e.deltaY > 0 ? 1/1.2 : 1.2;
+        const newS = Math.min(16, Math.max(0.25, S * f));
+        camX = wx - vx / newS; camY = wy - vy / newS; S = newS;
+    }, { passive: false });
+
+    // --- logic (Game of Life) ---
+    function updateWorld() {
+        for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) {
+            let n = 0;
+            for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) if (dx || dy) {
+                const nx = x + dx, ny = y + dy;
+                if (nx >= 0 && ny >= 0 && nx < COLS && ny < ROWS) n += filled[ny * COLS + nx];
+            }
+            const i = y * COLS + x;
+            next[i] = (n === 3 || (n === 2 && filled[i])) ? 1 : 0;
+        }
+    }
+
+    // --- drawing helpers ---
+    function clearViewport() {
+        // clear whole screen in screen space
+        const W = canvas.width, H = canvas.height;
+        ctx.setTransform(1,0,0,1,0,0);
+        ctx.clearRect(0, 0, W, H);
+    }
+
+    function beginCamera() {
+        ctx.setTransform(S, 0, 0, S, -camX * S, -camY * S);
+    }
+
+    // full redraw of the entire world (used on first paint & when camera changes)
+    function drawAllWorld(state) {
+        clearViewport();
+        beginCamera();
+        // background for world area
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(0, 0, COLS * CELL, ROWS * CELL);
+        // draw live cells
+        ctx.fillStyle = '#000';
+        for (let y = 0; y < ROWS; y++) {
+            const off = y * COLS;
+            for (let x = 0; x < COLS; x++) {
+                if (state[off + x]) ctx.fillRect(x, y, 1, 1);
+            }
+        }
+    }
+
+    // dirty rectangles over the entire world (no visible-region culling)
+        function drawDirtyGlobal() {
+            beginCamera();
+            for (let y = 0; y < ROWS; y++) {
+                const off = y * COLS;
+                for (let x = 0; x < COLS; x++) {
+                    const i = off + x;
+                    if (filled[i] !== next[i]) {
+                        ctx.fillStyle = next[i] ? '#000' : '#fff';
+                        ctx.fillRect(x, y, 1, 1);
+                    }
+                }
+            }
+        }
+
+    // --- loop ---
+    let prev = performance.now();
+    const STEP_INTERVAL = 1000 / 30;
+
+    // track previous camera to detect camera movement (needs full redraw)
+    let pCamX = camX, pCamY = camY, pS = S;
+
+    // initial full draw
+    drawAllWorld(filled);
+
+    function loop(now) {
+        const d = now - prev;
+        const camChanged = (camX !== pCamX) || (camY !== pCamY) || (S !== pS);
+
+        let total = 0;
+
+        if (d >= STEP_INTERVAL) {
+            // 1) step
+            const s = measure(updateWorld);
+            stepSum += s; stepSamples++; total += s;
+            prev = now - (d % STEP_INTERVAL);
+
+            // 2) draw: if camera changed, do full draw of 'next'; else dirty over whole world
+            if (camChanged) {
+                const dr = measure(() => drawAllWorld(next));
+                drawSum += dr; drawSamples++; total += dr;
+            } else {
+                const dr = measure(drawDirtyGlobal);
+                drawSum += dr; drawSamples++; total += dr;
+            }
+
+            // 3) commit new state
+            filled.set(next);
+
+        } else if (camChanged) {
+            // camera changed but no step this frame: re-render current 'filled'
+            const dr = measure(() => drawAllWorld(filled));
+            drawSum += dr; drawSamples++; total += dr;
+        }
+
+        // update "previous camera" only after any draw
+        if (camChanged) { pCamX = camX; pCamY = camY; pS = S; }
+
+        totalSum += total; totalSamples++;
+        requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+</script>
+</body>
+</html>

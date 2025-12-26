@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="sk">
+<meta charset="utf-8"/>
+<title>Grid: SAB Multi-Worker (Zoom + Metrics + Ping-Pong)</title>
+<style>
+    html,body{margin:0;background:#fff;overflow:hidden}
+    #view{display:block;width:100%;height:100vh;background:#fff;cursor:crosshair}
+    #stats{
+        position:fixed;top:10px;left:10px;font:22px monospace;color:#333;
+        background:rgba(255,255,255,.95);padding:12px 18px;border-radius:10px;
+        box-shadow:0 2px 8px rgba(0,0,0,0.15);
+        user-select:none;white-space:pre;line-height:1.6
+    }
+</style>
+
+<body>
+<canvas id="view"></canvas>
+<div id="stats">Loading...</div>
+
+<script>
+    const canvas=document.getElementById('view'),ctx=canvas.getContext('2d'),stats=document.getElementById('stats');
+    const COLS=2000,ROWS=2000,CELL=1,WORKERS=Math.min(4,navigator.hardwareConcurrency||4);
+
+    // --- Shared buffers (double buffer ping-pong) ---
+    const sabA=new SharedArrayBuffer(COLS*ROWS);
+    const sabB=new SharedArrayBuffer(COLS*ROWS);
+    const worldA=new Uint8Array(sabA);
+    const worldB=new Uint8Array(sabB);
+    for(let i=0;i<worldA.length;i++) worldA[i]=Math.random()<0.5?1:0;
+    let currentBuffer=0; // 0 = A active, 1 = B active
+
+    // --- Camera & zoom ---
+    let camX=0,camY=0,S=1.0,drag=false,sx=0,sy=0,ox=0,oy=0;
+    function fit(){canvas.width=innerWidth;canvas.height=innerHeight;}
+    addEventListener('resize',fit,{passive:true});fit();
+
+    canvas.addEventListener('pointerdown',e=>{
+        drag=true;sx=e.clientX;sy=e.clientY;ox=camX;oy=camY;
+        canvas.setPointerCapture(e.pointerId);
+    });
+    canvas.addEventListener('pointermove',e=>{
+        if(!drag)return;
+        camX=ox-(e.clientX-sx)/S; camY=oy-(e.clientY-sy)/S;
+    });
+    canvas.addEventListener('pointerup',e=>{
+        drag=false;try{canvas.releasePointerCapture(e.pointerId);}catch{};
+    });
+    canvas.addEventListener('wheel',e=>{
+        if(!(e.altKey||e.ctrlKey||e.metaKey))return;
+        e.preventDefault();
+        const r=canvas.getBoundingClientRect();
+        const vx=e.clientX-r.left,vy=e.clientY-r.top;
+        const wx=camX+vx/S,wy=camY+vy/S;
+        const f=e.deltaY>0?1/1.2:1.2;
+        const newS=Math.min(16,Math.max(0.25,S*f));
+        camX=wx-vx/newS; camY=wy-vy/newS; S=newS;
+    },{passive:false});
+
+    // --- Draw (uses current buffer) ---
+    function draw(){
+        const W=canvas.width,H=canvas.height;
+        const left=camX,top=camY,right=camX+W/S,bottom=camY+H/S;
+        const cs=Math.max(0,Math.floor(left/CELL)),ce=Math.min(COLS-1,Math.ceil(right/CELL));
+        const rs=Math.max(0,Math.floor(top/CELL)),re=Math.min(ROWS-1,Math.ceil(bottom/CELL));
+
+        const src=currentBuffer===0?worldA:worldB;
+        ctx.save();ctx.scale(S,S);ctx.translate(-camX,-camY);
+        ctx.fillStyle='#fff';ctx.fillRect(left,top,right-left,bottom-top);
+        ctx.fillStyle='#000';
+        for(let y=rs;y<=re;y++){
+            const off=y*COLS;
+            for(let x=cs;x<=ce;x++) if(src[off+x]) ctx.fillRect(x,y,1,1);
+        }
+        ctx.restore();
+    }
+
+    // --- Metrics ---
+    let stepSum=0,stepSamples=0,drawSum=0,drawSamples=0,last=performance.now();
+    function monitor(){
+        const now=performance.now();
+        if(now-last>=1000){
+            const s=(stepSum/Math.max(1,stepSamples)).toFixed(2),
+                d=(drawSum/Math.max(1,drawSamples)).toFixed(2);
+            stats.textContent=`Workers: ${WORKERS}
+Step (critical path): ${s} ms
+Draw avg: ${d} ms
+Buffers: SAB ping-pong
+Zoom: Alt/Ctrl + wheel`;
+            stepSum=drawSum=stepSamples=drawSamples=0;last=now;
+        }
+        requestAnimationFrame(monitor);
+    }
+    requestAnimationFrame(monitor);
+
+    // --- Worker code (SAB aware) ---
+    const workerCode=`
+let COLS,ROWS,fromY,toY,A,B;
+function step(srcIsA){
+  const src=srcIsA?A:B, dst=srcIsA?B:A;
+  const cols=COLS;
+  for(let y=fromY;y<toY;y++){
+    const yOff=y*cols;
+    for(let x=0;x<cols;x++){
+      let n=0;
+      for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){
+        if(!dx&&!dy) continue;
+        const nx=x+dx,ny=y+dy;
+        if(nx>=0&&ny>=0&&nx<cols&&ny<ROWS) n+=src[ny*cols+nx];
+      }
+      const i=yOff+x;
+      const alive=src[i];
+      dst[i]=(n===3||(n===2&&alive))?1:0;
+    }
+  }
+  postMessage({done:true});
+}
+onmessage=e=>{
+  const d=e.data;
+  if(d.init){
+    COLS=d.COLS;ROWS=d.ROWS;fromY=d.fromY;toY=d.toY;
+    A=new Uint8Array(d.sabA);B=new Uint8Array(d.sabB);
+    return;
+  }
+  if(d.step!==undefined) step(d.srcIsA);
+};
+`;
+    const blob=new Blob([workerCode],{type:"application/javascript"});
+    const url=URL.createObjectURL(blob);
+
+    // --- Spawn workers ---
+    const workers=[];
+    const band=Math.floor(ROWS/WORKERS);
+    for(let i=0;i<WORKERS;i++){
+        const fromY=i*band,toY=(i===WORKERS-1)?ROWS:(i+1)*band;
+        const w=new Worker(url);
+        w.postMessage({init:true,COLS,ROWS,fromY,toY,sabA,sabB});
+        workers.push({w,fromY,toY});
+    }
+
+    // --- Parallel step with SAB ping-pong ---
+    let working=false;
+    function startStep(){
+        if(working)return;
+        working=true;
+        let pending=WORKERS;
+        const t1=performance.now();
+        const srcIsA=(currentBuffer===0);
+        workers.forEach(({w})=>{
+            w.onmessage=()=>{
+                if(--pending===0){
+                    const stepTime=performance.now()-t1;
+                    stepSum+=stepTime;stepSamples++;
+                    currentBuffer^=1; // swap A↔B
+                    working=false;
+                }
+            };
+            w.postMessage({step:true,srcIsA});
+        });
+    }
+
+    // --- Loops ---
+    function renderLoop(){
+        const t1=performance.now();
+        draw();
+        drawSum+=performance.now()-t1;drawSamples++;
+        requestAnimationFrame(renderLoop);
+    }
+    requestAnimationFrame(renderLoop);
+
+    function computeLoop(){
+        startStep();
+        setTimeout(computeLoop,30); // ~30Hz simulation updates
+    }
+    computeLoop();
+</script>
+</body>
+</html>
