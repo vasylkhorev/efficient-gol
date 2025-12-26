@@ -4,7 +4,7 @@ Collection of small, runnable browser demos comparing different CPU and GPU
 rendering techniques for large Conway’s Game of Life simulations.
 
 These demos accompany the blog post:  
-👉 https://fuzzylife.netlify.app/blog/efficient-rendering-game-of-life
+👉 https://vasylkhorev.github.io/en/blog/efficient-gol
 
 ---
 
